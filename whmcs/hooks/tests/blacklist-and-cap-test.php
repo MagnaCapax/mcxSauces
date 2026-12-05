@@ -92,6 +92,90 @@ ok(pm_ppc_at_cap(20, 375, $caps, $held(2)) !== null, 'holds 2 of a cap-2 product
 ok(pm_ppc_at_cap(20, 999, $caps, $held(5)) === null, 'uncapped product: never at cap');
 ok(pm_ppc_at_cap(20, 374, [], $held(5)) === null, 'no caps configured: nothing capped');
 ok(pm_ppc_caps('/nonexistent/product-per-client-cap.json') === [], 'missing config file reads as no caps');
+ok(pm_ppc_cooldowns('/nonexistent/product-per-client-cap.json') === [], 'missing config file reads as no cooldowns');
+
+// Config: "cooldown_days" is optional, the old file form keeps working, bad entries are dropped (ADR-0015).
+$cfg = tempnam(sys_get_temp_dir(), 'ppc-cfg-');
+file_put_contents($cfg, '{"v":1,"caps":{"374":1,"297":1},"cooldown_days":{"297":90,"5":0,"x":3,"6":"9"}}');
+ok(pm_ppc_caps($cfg) === [374 => 1, 297 => 1], 'caps read as before next to a cooldown_days key');
+ok(pm_ppc_cooldowns($cfg) === [297 => 90], 'cooldown_days: only whole numbers of 1 or more for a product id');
+file_put_contents($cfg, '{"v":1,"caps":{"374":1}}');
+ok(pm_ppc_cooldowns($cfg) === [] && pm_ppc_caps($cfg) === [374 => 1], 'old config without cooldown_days: no cooldowns, caps unchanged');
+file_put_contents($cfg, '{"v":2,"caps":{"374":1},"cooldown_days":{"297":90}}');
+ok(pm_ppc_cooldowns($cfg) === [] && pm_ppc_caps($cfg) === [], 'unknown config version: nothing enabled');
+unlink($cfg);
+
+// Cooldown: the free trial (297, cap 1, 90 days) against 374 (cap 1 only). Today is 2026-12-05; the dates are counted by hand.
+$caps = [297 => 1, 374 => 1];
+$cool = [297 => 90];
+$trial = 'Free Seedbox Trial 30days';
+$names = function (int $pid) use ($trial): string {
+    return $pid === 297 ? $trial : 'Special ' . $pid;
+};
+$none = function (int $pid): int {
+    return 0;
+};
+$holdsOne = function (int $pid): int {
+    return 1;
+};
+$starts = function (array $dates): callable {
+    return function (int $pid) use ($dates): array {
+        return $dates;
+    };
+};
+$cart297 = [297 => 1];
+$today = '2026-12-05';
+$run = function (array $cart, callable $held, array $dates) use ($caps, $cool, $names, $starts, $today): array {
+    return pm_ppc_refusals($caps, $cool, $cart, $held, $starts($dates), $names, $today);
+};
+
+ok($run($cart297, $none, []) === [], 'no earlier trial: allowed');
+$r = $run($cart297, $holdsOne, ['2026-11-20']);
+ok(count($r) === 1 && $r[0]['text'] === 'Free Seedbox Trial 30days is limited to one per customer every 90 days. Your last one started on 20 November 2026; you can order a new one from 18 February 2027.',
+    'active trial started 15 days ago: refused, with the last date and the date from which a new one is possible');
+$r = $run($cart297, $none, ['2026-11-05']);
+ok(count($r) === 1 && $r[0]['text'] === 'Free Seedbox Trial 30days is limited to one per customer every 90 days. Your last one started on 5 November 2026; you can order a new one from 3 February 2027.',
+    'terminated trial from 30 days ago: refused with both dates');
+ok($run($cart297, $none, ['2026-08-27']) === [], 'terminated trial from 100 days ago: allowed');
+ok($run($cart297, $none, ['2026-09-06']) === [], 'a trial from exactly 90 days ago: allowed (from = today)');
+$r = $run($cart297, $none, ['2026-09-07']);
+ok(count($r) === 1 && strpos($r[0]['text'], 'you can order a new one from 6 December 2026.') !== false, 'a trial from 89 days ago: refused until tomorrow');
+$r = $run($cart297, $none, ['2025-01-10', '2026-11-05', '2026-03-01']);
+ok(count($r) === 1 && strpos($r[0]['text'], 'started on 5 November 2026') !== false, 'several earlier trials: the newest one sets the date');
+$r = $run($cart297, $holdsOne, ['2026-08-27']);
+ok(count($r) === 1 && $r[0]['text'] === 'Free Seedbox Trial 30days is limited to 1 per customer. Your account already has 1 (an unpaid order counts too).',
+    'an active trial older than the cooldown: the cap message, not the dates');
+ok($run($cart297, $none, ['0000-00-00', 'garbage', '2026-02-30', '']) === [], 'start dates that are not real dates are ignored');
+$r = $run([297 => 2], $none, []);
+ok(count($r) === 1 && strpos($r[0]['text'], 'Please reduce the quantity in your cart to 1.') !== false, 'quantity 2 with no history: the cap message');
+$r = $run([297 => 2], $none, ['2026-11-05']);
+ok(count($r) === 1 && strpos($r[0]['text'], 'every 90 days') !== false, 'quantity 2 inside the cooldown: one message, the cooldown one');
+
+// Other capped products are unchanged, and a cooldown only touches its own product.
+$r = $run([374 => 1], $holdsOne, ['2026-11-20']);
+ok(count($r) === 1 && $r[0]['text'] === 'Special 374 is limited to 1 per customer. Your account already has 1 (an unpaid order counts too).'
+    && $r[0]['log'] === 'product 374 cap 1 held 1 in cart 1', 'capped product without a cooldown: the old message and the old log line');
+ok($run([374 => 1], $none, ['2026-11-20']) === [], 'another product is not held back by the trial history');
+ok($run([999 => 1], $holdsOne, ['2026-11-20']) === [], 'an uncapped product is never refused');
+$r = $run([297 => 1, 374 => 1], $holdsOne, ['2026-11-20']);
+ok(count($r) === 2 && $r[0]['pid'] === 297 && $r[1]['pid'] === 374 && strpos($r[0]['text'], 'every 90 days') !== false
+    && strpos($r[1]['text'], 'Special 374 is limited to 1 per customer.') === 0, 'a cart with both: one refusal per product, each with its own message');
+ok(pm_ppc_refusals([], $cool, $cart297, $none, $starts(['2026-11-20']), $names, $today) !== [], 'a cooldown works without a cap entry');
+ok(pm_ppc_refusals($caps, [], $cart297, $none, $starts(['2026-11-20']), $names, $today) === [], 'no cooldown configured: history is not asked about');
+$r = $run($cart297, $none, ['2026-11-20']);
+ok($r[0]['log'] === 'product 297 cooldown 90 days last start 2026-11-20 from 2027-02-18', 'cooldown log line names the dates');
+
+// A cooldown that fails never switches the cap off: the cap row is kept, the failure goes to error_log.
+$boom = function (int $pid): array {
+    throw new RuntimeException('synthetic start date read failure');
+};
+$prevLog = ini_set('error_log', '/dev/null');
+$r = pm_ppc_refusals($caps, $cool, [297 => 1, 374 => 1], $holdsOne, $boom, $names, $today);
+ini_set('error_log', (string) $prevLog);
+ok(count($r) === 2 && strpos($r[1]['text'], 'Your account already has 1') !== false, 'start date read fails: both cap refusals stay');
+ok(pm_ppc_date_plus('2026-12-05', 90) === '2027-03-05' && pm_ppc_date_plus('2026-02-30', 1) === '', 'date_plus: a real date moves, an impossible one is empty');
+ok(pm_ppc_cooldown_message(['name' => '<b>x</b>', 'days' => 2, 'last' => '2026-12-04', 'from' => '2026-12-06']) === '&lt;b&gt;x&lt;/b&gt; is limited to one per customer every 2 days. Your last one started on 4 December 2026; you can order a new one from 6 December 2026.',
+    'the product name is HTML-escaped in the cooldown message');
 
 echo "blacklist-and-cap: $pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

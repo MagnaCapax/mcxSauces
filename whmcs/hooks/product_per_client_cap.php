@@ -15,11 +15,18 @@
  *   transfer paths ask it before moving a capped service to a recipient, so a transfer
  *   cannot do what checkout refuses.
  *
+ *   Cooldown (optional, per product, ADR-0015): "one every N days". A customer who started
+ *   one of the product fewer than N days ago is refused with a message that names the date
+ *   of that last one and the first day a new one can be ordered. Every provisioned service
+ *   counts whatever its status today (a terminated or cancelled trial still did); a service
+ *   that never got an account (status Pending, or no username) does not. Checkout only.
+ *
  * THE CONFIG FILE
  * ---------------
  * JSON, readable by the web user, kept OUTSIDE the web root:
- *   {"v":1,"caps":{"<product id>":<max services per customer>}}
- * An empty "caps" object turns the hook into a no-op. Caps below 1 are ignored.
+ *   {"v":1,"caps":{"<product id>":<max services per customer>},"cooldown_days":{"<product id>":<days>}}
+ * "cooldown_days" is optional. A product may carry a cap, a cooldown or both. Values below 1
+ * are ignored. An empty "caps" object and no cooldown turn the hook into a no-op.
  *
  * LIMITS (by design, documented rather than hidden)
  * -------------------------------------------------
@@ -29,6 +36,9 @@
  *   order is visible to staff and can be cancelled.
  * - It counts services per customer account, not per person; the operator's other
  *   fraud tooling covers people who open several accounts.
+ * - The cooldown is not asked by the transfer paths (pm_ppc_at_cap knows the cap only).
+ * - A failure in the cooldown rule is logged to error_log and skipped, so it never switches
+ *   the cap rule off in the same request.
  *
  * FAILURE MODE
  * ------------
@@ -55,23 +65,38 @@ if (!defined('PM_PRODUCT_CAP_FILE')) {
 
 if (!function_exists('pm_ppc_caps')) {
 
+    /** The config file decoded; null when missing, unreadable or not {"v":1,"caps":{...}}. */
+    function pm_ppc_config(string $file = PM_PRODUCT_CAP_FILE): ?array
+    {
+        if (!is_file($file)) {
+            return null;
+        }
+        $data = json_decode((string) @file_get_contents($file), true);
+        return is_array($data) && ($data['v'] ?? null) === 1 && is_array($data['caps'] ?? null) ? $data : null;
+    }
+
+    /** [pid => n] from a decoded JSON object: keys are product ids, values whole numbers of 1 or more. */
+    function pm_ppc_positive_map($raw): array
+    {
+        $out = [];
+        foreach (is_array($raw) ? $raw : [] as $pid => $n) {
+            if (ctype_digit((string) $pid) && (int) $pid > 0 && is_int($n) && $n >= 1) {
+                $out[(int) $pid] = $n;
+            }
+        }
+        return $out;
+    }
+
     /** Caps from the config file as [pid => max]; [] when missing, unreadable or malformed. */
     function pm_ppc_caps(string $file = PM_PRODUCT_CAP_FILE): array
     {
-        if (!is_file($file)) {
-            return [];
-        }
-        $data = json_decode((string) @file_get_contents($file), true);
-        if (!is_array($data) || ($data['v'] ?? null) !== 1 || !is_array($data['caps'] ?? null)) {
-            return [];
-        }
-        $caps = [];
-        foreach ($data['caps'] as $pid => $max) {
-            if (ctype_digit((string) $pid) && (int) $pid > 0 && is_int($max) && $max >= 1) {
-                $caps[(int) $pid] = $max;
-            }
-        }
-        return $caps;
+        return pm_ppc_positive_map((pm_ppc_config($file) ?? [])['caps'] ?? []);
+    }
+
+    /** Cooldowns from the config file as [pid => days]; [] when none are set. */
+    function pm_ppc_cooldowns(string $file = PM_PRODUCT_CAP_FILE): array
+    {
+        return pm_ppc_positive_map((pm_ppc_config($file) ?? [])['cooldown_days'] ?? []);
     }
 
     /** Quantity per product id in the cart's product lines (a line without qty is 1). */
@@ -145,11 +170,94 @@ if (!function_exists('pm_ppc_caps')) {
         return $msg;
     }
 
+    /** $ymd plus $days days as 'Y-m-d'; '' when $ymd is not a real calendar date (WHMCS keeps 0000-00-00 for unset dates). */
+    function pm_ppc_date_plus(string $ymd, int $days): string
+    {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) !== 1 || $ymd === '0000-00-00') {
+            return '';
+        }
+        try {
+            $date = new DateTimeImmutable($ymd, new DateTimeZone('UTC'));
+        } catch (\Exception $e) {
+            return '';
+        }
+        return $date->format('Y-m-d') === $ymd ? $date->modify(sprintf('%+d days', $days))->format('Y-m-d') : '';
+    }
+
+    /**
+     * Pure cooldown decision. $starts = start dates ('Y-m-d') of the customer's earlier services of one product, $days = the
+     * cooldown, $today = 'Y-m-d'. Returns ['last' => newest start, 'from' => first day a new one may be ordered] while $today is
+     * before 'from', else null. A start date that is not a real date is ignored.
+     */
+    function pm_ppc_cooldown_row(array $starts, int $days, string $today): ?array
+    {
+        $last = '';
+        foreach ($starts as $start) {
+            $day = pm_ppc_date_plus((string) $start, 0);
+            if ($day > $last) {
+                $last = $day;
+            }
+        }
+        $from = $last === '' ? '' : pm_ppc_date_plus($last, $days);
+        return $from !== '' && $today < $from ? ['last' => $last, 'from' => $from] : null;
+    }
+
+    /** Customer-facing message for one cooldown row [name, days, last, from]; the product name is HTML-escaped. */
+    function pm_ppc_cooldown_message(array $row): string
+    {
+        $name = htmlspecialchars($row['name'] !== '' ? $row['name'] : 'This product', ENT_QUOTES, 'UTF-8');
+        $show = function (string $ymd): string {
+            return (new DateTimeImmutable($ymd, new DateTimeZone('UTC')))->format('j F Y');
+        };
+        return sprintf('%s is limited to one per customer every %d days. Your last one started on %s; you can order a new one from %s.',
+            $name, $row['days'], $show($row['last']), $show($row['from']));
+    }
+
+    /**
+     * Start dates ('Y-m-d') of the client's earlier services of $pid that were really provisioned: any status but Pending, and a
+     * username set (an order that never got an account, such as one staff cancelled, did not start anything). Needs WHMCS.
+     */
+    function pm_ppc_start_dates(int $clientId, int $pid): array
+    {
+        if ($clientId <= 0) {
+            return [];
+        }
+        return \WHMCS\Database\Capsule::table('tblhosting')->where('userid', $clientId)->where('packageid', $pid)
+            ->where('domainstatus', '<>', 'Pending')->where('username', '<>', '')->pluck('regdate')->all();
+    }
+
+    /**
+     * Pure decision for a whole cart: one refusal per product, the cooldown's (it names the dates) winning over the cap's.
+     * $held(pid) = services held now, $startDates(pid) = start dates of earlier services, $name(pid) = product name.
+     * Returns rows ['pid', 'text' => customer message, 'log' => Activity Log text]. A cooldown that throws is logged and skipped.
+     */
+    function pm_ppc_refusals(array $caps, array $cooldowns, array $cartQty, callable $held, callable $startDates, callable $name, string $today): array
+    {
+        $rows = [];
+        foreach (pm_ppc_over_cap($caps, $cartQty, $held, $name) as $r) {
+            $rows[$r['pid']] = ['pid' => $r['pid'], 'text' => pm_ppc_message($r),
+                'log' => sprintf('product %d cap %d held %d in cart %d', $r['pid'], $r['cap'], $r['held'], $r['in_cart'])];
+        }
+        foreach ($cooldowns as $pid => $days) {
+            try {
+                $hit = isset($cartQty[$pid]) ? pm_ppc_cooldown_row((array) $startDates($pid), $days, $today) : null;
+                if ($hit !== null) {
+                    $rows[$pid] = ['pid' => $pid, 'text' => pm_ppc_cooldown_message($hit + ['name' => (string) $name($pid), 'days' => $days]),
+                        'log' => sprintf('product %d cooldown %d days last start %s from %s', $pid, $days, $hit['last'], $hit['from'])];
+                }
+            } catch (\Throwable $e) {
+                error_log('product_per_client_cap cooldown skipped for product ' . $pid . ': ' . $e->getMessage());
+            }
+        }
+        return array_values($rows);
+    }
+
     if (function_exists('add_hook') && defined('ROOTDIR')) {
         add_hook('ShoppingCartValidateCheckout', 1, function ($vars) {
             try {
                 $caps = pm_ppc_caps();
-                if ($caps === []) {
+                $cooldowns = pm_ppc_cooldowns();
+                if ($caps === [] && $cooldowns === []) {
                     return '';
                 }
                 $cart = class_exists('\WHMCS\Session') ? \WHMCS\Session::get('cart') : null;
@@ -164,15 +272,17 @@ if (!function_exists('pm_ppc_caps')) {
                 $name = function (int $pid): string {
                     return (string) \WHMCS\Database\Capsule::table('tblproducts')->where('id', $pid)->value('name');
                 };
-                $over = pm_ppc_over_cap($caps, $cartQty, $held, $name);
-                if ($over === []) {
+                $startDates = function (int $pid) use ($clientId): array {
+                    return pm_ppc_start_dates($clientId, $pid);
+                };
+                $rows = pm_ppc_refusals($caps, $cooldowns, $cartQty, $held, $startDates, $name, date('Y-m-d'));
+                if ($rows === []) {
                     return '';
                 }
                 $errors = [];
-                foreach ($over as $row) {
-                    logActivity(sprintf('PRODUCT-CAP checkout refused: product %d cap %d held %d in cart %d, client_id=%d',
-                        $row['pid'], $row['cap'], $row['held'], $row['in_cart'], $clientId));
-                    $errors[] = pm_ppc_message($row);
+                foreach ($rows as $row) {
+                    logActivity(sprintf('PRODUCT-CAP checkout refused: %s, client_id=%d', $row['log'], $clientId));
+                    $errors[] = $row['text'];
                 }
                 return $errors;
             } catch (\Throwable $e) {
