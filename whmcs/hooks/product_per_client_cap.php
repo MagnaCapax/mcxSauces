@@ -10,6 +10,8 @@
  *     (Pending, Active or Suspended — an unpaid order counts) plus the quantity in
  *     the cart must not exceed the cap. Otherwise checkout is refused with a message
  *     naming the product and the limit, and an Activity Log line is written.
+ *     A product may also set "pending_days" (ADR-0016): a Pending service older than that
+ *     many days no longer counts (see THE CONFIG FILE).
  *   Guests (no account yet) hold nothing, so only the cart quantity counts.
  *   pm_ppc_at_cap() gives the same answer to other callers: the customer-to-customer
  *   transfer paths ask it before moving a capped service to a recipient, so a transfer
@@ -24,9 +26,14 @@
  * THE CONFIG FILE
  * ---------------
  * JSON, readable by the web user, kept OUTSIDE the web root:
- *   {"v":1,"caps":{"<product id>":<max services per customer>},"cooldown_days":{"<product id>":<days>}}
- * "cooldown_days" is optional. A product may carry a cap, a cooldown or both. Values below 1
- * are ignored. An empty "caps" object and no cooldown turn the hook into a no-op.
+ *   {"v":1,"caps":{"<product id>":<max services per customer>},"cooldown_days":{"<product id>":<days>},
+ *    "pending_days":{"<product id>":<days>}}
+ * "cooldown_days" and "pending_days" are optional. A product may carry a cap, a cooldown or both. Values
+ * below 1 are ignored. An empty "caps" object and no cooldown turn the hook into a no-op.
+ * "pending_days" (ADR-0016): a Pending service whose order is that many days old stops counting toward the
+ * cap, because an order that waited that long can no longer become what it was ordered as (a free trial
+ * ends 31 days after its order date, so its product sets 31). A Pending service counts without the key.
+ * Active and Suspended services always count.
  *
  * LIMITS (by design, documented rather than hidden)
  * -------------------------------------------------
@@ -37,6 +44,8 @@
  * - It counts services per customer account, not per person; the operator's other
  *   fraud tooling covers people who open several accounts.
  * - The cooldown is not asked by the transfer paths (pm_ppc_at_cap knows the cap only).
+ * - A product with "pending_days" lets a customer order again once an undelivered order is that old:
+ *   waiting that long is what gets a new order through. Delivered services are unaffected.
  * - A failure in the cooldown rule is logged to error_log and skipped, so it never switches
  *   the cap rule off in the same request.
  *
@@ -99,6 +108,12 @@ if (!function_exists('pm_ppc_caps')) {
         return pm_ppc_positive_map((pm_ppc_config($file) ?? [])['cooldown_days'] ?? []);
     }
 
+    /** Pending expiry from the config file as [pid => days]; [] when none are set (ADR-0016). */
+    function pm_ppc_pending_days(string $file = PM_PRODUCT_CAP_FILE): array
+    {
+        return pm_ppc_positive_map((pm_ppc_config($file) ?? [])['pending_days'] ?? []);
+    }
+
     /** Quantity per product id in the cart's product lines (a line without qty is 1). */
     function pm_ppc_cart_quantities(array $products): array
     {
@@ -133,14 +148,48 @@ if (!function_exists('pm_ppc_caps')) {
         return $over;
     }
 
-    /** Services of $pid the client holds that count toward the cap (an unpaid order counts). Needs WHMCS. */
-    function pm_ppc_held(int $clientId, int $pid): int
+    /**
+     * Does one service count toward the cap? Active and Suspended always do. Pending does while its order is younger than
+     * $pendingDays (null: always), counted from the order date $regdate ('Y-m-d') to $today; a Pending service stops
+     * counting on the day $regdate + $pendingDays. Every other status never counts. An order date that is not a real date
+     * keeps a Pending service counting.
+     */
+    function pm_ppc_counts(string $status, string $regdate, ?int $pendingDays, string $today): bool
+    {
+        if ($status === 'Active' || $status === 'Suspended') {
+            return true;
+        }
+        if ($status !== 'Pending') {
+            return false;
+        }
+        $until = $pendingDays === null ? '' : pm_ppc_date_plus($regdate, $pendingDays);
+        return $until === '' || $today < $until;
+    }
+
+    /** How many of $rows (each ['domainstatus', 'regdate']) count toward the cap: the pure core of pm_ppc_held(). */
+    function pm_ppc_count_held(array $rows, ?int $pendingDays, string $today): int
+    {
+        $n = 0;
+        foreach ($rows as $row) {
+            if (is_array($row) && pm_ppc_counts((string) ($row['domainstatus'] ?? ''), (string) ($row['regdate'] ?? ''), $pendingDays, $today)) {
+                $n++;
+            }
+        }
+        return $n;
+    }
+
+    /** Services of $pid the client holds that count toward the cap (an unpaid order counts, unless "pending_days" ends it). Needs WHMCS. */
+    function pm_ppc_held(int $clientId, int $pid, ?string $today = null): int
     {
         if ($clientId <= 0) {
             return 0;
         }
-        return (int) \WHMCS\Database\Capsule::table('tblhosting')->where('userid', $clientId)
-            ->where('packageid', $pid)->whereIn('domainstatus', ['Pending', 'Active', 'Suspended'])->count();
+        $rows = [];
+        foreach (\WHMCS\Database\Capsule::table('tblhosting')->where('userid', $clientId)->where('packageid', $pid)
+            ->whereIn('domainstatus', ['Pending', 'Active', 'Suspended'])->get(['domainstatus', 'regdate']) as $r) {
+            $rows[] = ['domainstatus' => (string) $r->domainstatus, 'regdate' => (string) $r->regdate];
+        }
+        return pm_ppc_count_held($rows, pm_ppc_pending_days()[$pid] ?? null, $today ?? date('Y-m-d'));
     }
 
     /**

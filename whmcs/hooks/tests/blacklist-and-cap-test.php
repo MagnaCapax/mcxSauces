@@ -177,5 +177,57 @@ ok(pm_ppc_date_plus('2026-12-05', 90) === '2027-03-05' && pm_ppc_date_plus('2026
 ok(pm_ppc_cooldown_message(['name' => '<b>x</b>', 'days' => 2, 'last' => '2026-12-04', 'from' => '2026-12-06']) === '&lt;b&gt;x&lt;/b&gt; is limited to one per customer every 2 days. Your last one started on 4 December 2026; you can order a new one from 6 December 2026.',
     'the product name is HTML-escaped in the cooldown message');
 
+// Pending expiry (ADR-0016): "pending_days" lets an undelivered order stop counting toward the cap once it is that old.
+$dir = sys_get_temp_dir() . '/ppc-pending-' . getmypid();
+@mkdir($dir, 0700);
+$cfgFile = $dir . '/c.json';
+file_put_contents($cfgFile, '{"v":1,"caps":{"297":1},"pending_days":{"297":31,"5":0,"x":3,"7":"2","8":-1,"9":1.5,"11":2}}');
+ok(pm_ppc_pending_days($cfgFile) === [297 => 31, 11 => 2], 'pending_days: whole numbers of 1 or more are kept, bad entries ignored');
+file_put_contents($cfgFile, '{"v":1,"caps":{"297":1}}');
+ok(pm_ppc_pending_days($cfgFile) === [], 'pending_days: absent key means no expiry');
+ok(pm_ppc_pending_days($dir . '/none.json') === [] && pm_ppc_caps($cfgFile) === [297 => 1], 'pending_days: missing file means none; caps parse as before');
+file_put_contents($cfgFile, '{"v":1,"caps":{"297":1},"pending_days":"31"}');
+ok(pm_ppc_pending_days($cfgFile) === [], 'pending_days: a value that is not an object means none');
+@unlink($cfgFile);
+@rmdir($dir);
+
+$t = '2026-12-05';
+ok(pm_ppc_counts('Active', '2020-01-01', 31, $t) && pm_ppc_counts('Suspended', '2020-01-01', 31, $t), 'an Active or Suspended service counts however old');
+ok(!pm_ppc_counts('Terminated', $t, 31, $t) && !pm_ppc_counts('Cancelled', $t, null, $t) && !pm_ppc_counts('Fraud', $t, 31, $t) && !pm_ppc_counts('', $t, 31, $t),
+    'Terminated, Cancelled, Fraud and unknown statuses never count');
+ok(pm_ppc_counts('Pending', '2026-12-05', 31, $t) && pm_ppc_counts('Pending', '2026-11-06', 31, $t), 'a Pending order from today and one from 29 days ago count');
+ok(pm_ppc_counts('Pending', '2026-11-05', 31, $t), 'a Pending order from 30 days ago still counts');
+ok(!pm_ppc_counts('Pending', '2026-11-04', 31, $t), 'a Pending order from 31 days ago stops counting that day');
+ok(!pm_ppc_counts('Pending', '2026-04-09', 31, $t), 'a Pending order from 240 days ago does not count');
+ok(pm_ppc_counts('Pending', '2026-04-09', null, $t), 'a product without pending_days counts a Pending order however old');
+ok(pm_ppc_counts('Pending', '0000-00-00', 31, $t) && pm_ppc_counts('Pending', 'garbage', 31, $t) && pm_ppc_counts('Pending', '', 31, $t),
+    'a Pending order with no real date keeps counting');
+ok(pm_ppc_counts('Pending', '2026-12-31', 31, $t), 'a Pending order dated in the future counts');
+
+// The count a customer is held to. The 2026-12-03/04 farming case: three Pending orders from the last two days and seven Active ones.
+$farm = array_merge(array_fill(0, 3, ['domainstatus' => 'Pending', 'regdate' => '2026-12-04']), array_fill(0, 7, ['domainstatus' => 'Active', 'regdate' => '2026-12-03']));
+ok(pm_ppc_count_held($farm, 31, $t) === 10 && pm_ppc_count_held($farm, null, $t) === 10, 'young Pending and Active orders: all ten count with or without pending_days');
+$stale = [['domainstatus' => 'Pending', 'regdate' => '2026-04-09'], ['domainstatus' => 'Pending', 'regdate' => '2026-07-06']];
+ok(pm_ppc_count_held($stale, 31, $t) === 0 && pm_ppc_count_held($stale, null, $t) === 2, 'two stale Pending orders: none count with pending_days, both without');
+ok(pm_ppc_count_held(array_merge($stale, [['domainstatus' => 'Active', 'regdate' => '2026-12-01']]), 31, $t) === 1, 'stale Pending next to a live trial: only the live one counts');
+ok(pm_ppc_count_held(array_merge($stale, [['domainstatus' => 'Pending', 'regdate' => '2026-12-01']]), 31, $t) === 1, 'stale Pending next to a young one: only the young one counts');
+ok(pm_ppc_count_held([], 31, $t) === 0 && pm_ppc_count_held(['junk', ['domainstatus' => 'Terminated', 'regdate' => $t]], 31, $t) === 0, 'no rows, junk rows and ended services: zero');
+
+// The cap's decision on those counts: a customer whose only held service is a stale order may order again, one with a young one may not.
+$heldFrom = function (array $rows) use ($t): callable {
+    return function (int $pid) use ($rows, $t): int {
+        return pm_ppc_count_held($rows, 31, $t);
+    };
+};
+ok($run($cart297, $heldFrom($stale), []) === [], 'only stale Pending orders held: a new trial is allowed');
+$r = $run($cart297, $heldFrom([['domainstatus' => 'Pending', 'regdate' => '2026-12-01']]), []);
+ok(count($r) === 1 && strpos($r[0]['text'], 'Your account already has 1') !== false, 'a young Pending order held: a new trial is refused');
+ok(count($run($cart297, $heldFrom($farm), [])) === 1, 'the farming case: still refused');
+ok(count($run($cart297, $heldFrom($stale), ['2026-11-20'])) === 1, 'stale Pending orders do not lift the cooldown of a trial started 15 days ago');
+$at = pm_ppc_at_cap(77, 297, [297 => 1], function (int $c, int $p) use ($stale, $t): int {
+    return pm_ppc_count_held($stale, 31, $t);
+});
+ok($at === null, 'transfer path: a recipient with only stale Pending orders is not at the cap');
+
 echo "blacklist-and-cap: $pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
