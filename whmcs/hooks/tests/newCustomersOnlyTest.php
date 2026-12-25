@@ -1,0 +1,168 @@
+<?php
+/**
+ * Plain-PHP test for the new-customers-only checkout rule (newCustomersOnly.php, ADR-0017). Loads the hook outside
+ * WHMCS, so nothing registers and no database is used: the providers that read the database are replaced by fixtures.
+ * Run: php whmcs/hooks/tests/newCustomersOnlyTest.php [--hook=FILE]  (exit 0 = all pass; --hook checks a mutated copy)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+declare(strict_types=1);
+
+$hookFile = __DIR__ . '/../newCustomersOnly.php';
+foreach (array_slice($argv, 1) as $a) {
+    if (strncmp($a, '--hook=', 7) === 0) {
+        $hookFile = substr($a, 7);
+    }
+}
+require $hookFile;
+
+$pass = 0;
+$fail = 0;
+function ok(bool $cond, string $name): void
+{
+    global $pass, $fail;
+    if ($cond) {
+        $pass++;
+    } else {
+        $fail++;
+        echo "FAIL: $name\n";
+    }
+}
+
+// Config file: missing, unreadable JSON, wrong version, wrong shape, mixed values.
+$dir = sys_get_temp_dir() . '/nco-test-' . bin2hex(random_bytes(4));
+mkdir($dir, 0700);
+$cfg = $dir . '/new-customers-only.json';
+ok(pmNewOnlyPids($cfg) === [], 'missing config lists nothing');
+file_put_contents($cfg, '{not json');
+ok(pmNewOnlyPids($cfg) === [], 'bad JSON lists nothing');
+file_put_contents($cfg, '{"v":2,"pids":[422]}');
+ok(pmNewOnlyPids($cfg) === [], 'wrong version lists nothing');
+file_put_contents($cfg, '{"v":1,"pids":"422"}');
+ok(pmNewOnlyPids($cfg) === [], 'pids that is not a list lists nothing');
+file_put_contents($cfg, '{"v":1,"pids":[422,"423",0,-5,422,1.5,500]}');
+ok(pmNewOnlyPids($cfg) === [422, 500], 'only positive whole product ids, once each');
+file_put_contents($cfg, '{"v":1,"pids":[]}');
+ok(pmNewOnlyPids($cfg) === [], 'empty list lists nothing');
+unlink($cfg);
+rmdir($dir);
+
+// The two mail domains the rule knows by name; fixtures are built from them with synthetic local parts.
+$gm = 'gmail.com';
+$gmo = 'googlemail.com';
+
+// Mailbox key: case, +tag, Gmail dots and googlemail are one mailbox; other domains keep their dots.
+ok(pmNewOnlyEmailKey('Anna.Virtanen+shop@' . strtoupper($gm)) === 'annavirtanen@' . $gm, 'gmail: case, dots and +tag dropped');
+ok(pmNewOnlyEmailKey('anna.virtanen@' . $gmo) === 'annavirtanen@' . $gm, 'googlemail is gmail');
+ok(pmNewOnlyEmailKey('anna.virtanen@example.test') === 'anna.virtanen@example.test', 'other domains keep their dots');
+ok(pmNewOnlyEmailKey('anna+x@example.test') === 'anna@example.test', 'other domains: +tag dropped');
+ok(pmNewOnlyEmailKey('  ANNA@Example.Test ') === 'anna@example.test', 'trimmed and lowercased');
+ok(pmNewOnlyEmailKey('+tag@example.test') === '', 'empty local part after the tag gives no key');
+ok(pmNewOnlyEmailKey('no-at-sign') === '' && pmNewOnlyEmailKey('') === '', 'no mailbox gives no key');
+ok(pmNewOnlyEmailKey('anna@example.test') !== pmNewOnlyEmailKey('anne@example.test'), 'different mailboxes differ');
+
+// Phone, address, name keys.
+ok(pmNewOnlyPhoneKey('+358 40 123 4567') === pmNewOnlyPhoneKey('040-123-4567'), 'phone: country code and trunk zero do not matter');
+ok(pmNewOnlyPhoneKey('12345') === '', 'phone under 8 digits gives no key');
+ok(pmNewOnlyAddressKey('Mannerheimintie 12 A 5') === pmNewOnlyAddressKey('mannerheimintie  12, a 5'), 'address: case and punctuation do not matter');
+ok(pmNewOnlyAddressKey('Åkerlund 14') === pmNewOnlyAddressKey('akerlund 14'), 'address: accents stripped');
+ok(pmNewOnlyAddressKey('Elm 1') === '', 'address under 6 characters gives no key');
+ok(pmNewOnlyNamePairs('Anna Maria', 'Virtanen') === ['anna|maria', 'anna|virtanen', 'maria|virtanen'], 'name: unordered sorted pairs');
+ok(pmNewOnlyNamePairs('Virtanen', 'Anna') === ['anna|virtanen'], 'name: order does not matter');
+ok(pmNewOnlyNamePairs('Anna', '') === [], 'a one-token name has no pair');
+ok(pmNewOnlyNamePairs('J.', 'Smith') === [], 'an initial is dropped, so no pair');
+
+// Parity with the payer blocklist hook (payer_blocklist.php) for the keys both files build: the same inputs give a key in
+// one exactly when they give a key in the other, and two inputs agree in one exactly when they agree in the other.
+require __DIR__ . '/../payer_blocklist.php';
+$saltP = 'salt-for-tests-0123456789';
+foreach ([['+358 40 123 4567', '04-0123 4567'], ['12345', '12345'], ['+60.12 345 6789', '012-345 6789'], ['0401234567', '0409999999']] as [$a, $b]) {
+    ok((pmNewOnlyPhoneKey($a) === '') === (pm_pbl_phone_key($a, $saltP) === ''), "phone parity (has key): $a");
+    ok((pmNewOnlyPhoneKey($a) === pmNewOnlyPhoneKey($b)) === (pm_pbl_phone_key($a, $saltP) === pm_pbl_phone_key($b, $saltP)), "phone parity (agreement): $a / $b");
+}
+foreach ([['Mannerheimintie 12 A 5', 'mannerheimintie  12, a 5'], ['Elm 1', 'Elm 1'], ['Åkerlund 14', 'akerlund 14'], ['Main Street 5', 'Main Street 6']] as [$a, $b]) {
+    ok((pmNewOnlyAddressKey($a) === '') === (pm_pbl_address_key($a, $saltP) === ''), "address parity (has key): $a");
+    ok((pmNewOnlyAddressKey($a) === pmNewOnlyAddressKey($b)) === (pm_pbl_address_key($a, $saltP) === pm_pbl_address_key($b, $saltP)), "address parity (agreement): $a / $b");
+}
+foreach ([['Anna Maria', 'Virtanen'], ['Anna', ''], ['J.', 'Smith'], ['Zoë', 'Müller-Lehtonen']] as [$a, $b]) {
+    ok(count(pmNewOnlyNamePairs($a, $b)) === count(pm_pbl_name_keys($a . ' ' . $b, $saltP)), "name parity (pair count): $a $b");
+}
+
+// The reason matrix: each rule alone, and the lone details that must NOT refuse.
+$row = ['firstname' => 'Anna', 'lastname' => 'Virtanen', 'email' => 'anna.virtanen@' . $gm, 'address1' => 'Mannerheimintie 12', 'phonenumber' => '+358401234567'];
+$stranger = ['firstname' => 'Pekka', 'lastname' => 'Korhonen', 'email' => 'pekka@example.test', 'address1' => 'Aleksanterinkatu 3', 'phonenumber' => '+358509998877'];
+$other = pmNewOnlyIdentity($row);
+$with = static function (array $change) use ($stranger): array {
+    return pmNewOnlyIdentity(array_replace($stranger, $change));
+};
+ok(pmNewOnlyReasons($with(['email' => 'AnnaVirtanen+deal@' . $gmo]), $other, false) === ['email'], 'same mailbox alone refuses');
+ok(pmNewOnlyReasons($with(['firstname' => 'Anna', 'lastname' => 'Virtanen', 'address1' => 'MANNERHEIMINTIE 12']), $other, false) === ['name+address'], 'name + address refuses');
+ok(pmNewOnlyReasons($with(['firstname' => 'Virtanen', 'lastname' => 'Anna', 'phonenumber' => '0401234567']), $other, false) === ['name+phone'], 'name + phone refuses');
+ok(pmNewOnlyReasons($with(['firstname' => 'Anna', 'lastname' => 'Virtanen']), $other, true) === ['ip+identity'], 'same IP + name refuses');
+ok(pmNewOnlyReasons($with(['address1' => 'Mannerheimintie 12']), $other, true) === ['ip+identity'], 'same IP + address refuses');
+ok(pmNewOnlyReasons($with(['phonenumber' => '0401234567']), $other, true) === ['ip+identity'], 'same IP + phone refuses');
+ok(pmNewOnlyReasons($with([]), $other, true) === [], 'same IP alone never refuses');
+ok(pmNewOnlyReasons($with(['firstname' => 'Anna', 'lastname' => 'Virtanen']), $other, false) === [], 'same name alone never refuses');
+ok(pmNewOnlyReasons($with(['address1' => 'Mannerheimintie 12']), $other, false) === [], 'same address alone never refuses');
+ok(pmNewOnlyReasons($with(['phonenumber' => '0401234567']), $other, false) === [], 'same phone alone never refuses');
+ok(pmNewOnlyReasons($with(['address1' => 'Mannerheimintie 12', 'phonenumber' => '0401234567']), $other, false) === [], 'address + phone without a name or IP does not refuse');
+ok(pmNewOnlyReasons($with([]), $other, false) === [], 'a stranger matches nothing');
+ok(pmNewOnlyReasons(pmNewOnlyIdentity([]), pmNewOnlyIdentity([]), true) === [], 'two empty identities never match, even on one IP');
+
+// Matches over many accounts, with the shared-exit rule.
+$paying = [
+    ['id' => 11] + $row,
+    ['id' => 12] + $stranger,
+    ['id' => 13, 'firstname' => 'Liisa', 'lastname' => 'Nieminen', 'email' => 'liisa@example.test', 'address1' => 'Hameentie 5', 'phonenumber' => ''],
+];
+$buyerIp = pmNewOnlyIdentity(['firstname' => 'Liisa', 'lastname' => 'Nieminen', 'email' => 'new@example.test', 'address1' => '', 'phonenumber' => '']);
+ok(pmNewOnlyMatches($buyerIp, $paying, [13]) === [13 => ['ip+identity']], 'one holder of the IP with the same name: matched');
+ok(pmNewOnlyMatches($buyerIp, $paying, [99]) === [], 'the IP held by an account that is not the one with the name: no match');
+ok(pmNewOnlyMatches($buyerIp, $paying, []) === [], 'no IP holders: no match');
+$crowd = array_merge([13], range(100, 109));
+ok(count($crowd) === 11 && pmNewOnlyMatches($buyerIp, $paying, $crowd) === [], 'an IP 11 accounts ordered from is a shared exit: no match');
+$ten = array_merge([13], range(100, 108));
+ok(count($ten) === 10 && pmNewOnlyMatches($buyerIp, $paying, $ten) === [13 => ['ip+identity']], 'an IP 10 accounts ordered from still counts');
+ok(pmNewOnlyMatches(pmNewOnlyIdentity($row), $paying, []) === [11 => ['email', 'name+address', 'name+phone']], 'a full copy of an account matches it on every rule only');
+
+// The whole-cart decision with provider fixtures.
+$calls = ['paid' => 0, 'row' => 0, 'paying' => 0, 'ip' => 0];
+$mk = static function (bool $paid, array $payingRows, array $holders, ?\Throwable $boom = null) use (&$calls): array {
+    return [
+        static function (int $id) use ($paid, &$calls): bool { $calls['paid']++; return $paid; },
+        static function (int $id) use (&$calls): array { $calls['row']++; return ['firstname' => 'Liisa', 'lastname' => 'Nieminen', 'email' => 'new@example.test', 'address1' => '', 'phonenumber' => '']; },
+        static function (int $id) use ($payingRows, $boom, &$calls): array { $calls['paying']++; if ($boom) { throw $boom; } return $payingRows; },
+        static function (int $id) use ($holders, &$calls): array { $calls['ip']++; return $holders; },
+        static function (int $pid): string { return 'New <Year> Box'; },
+    ];
+};
+$run = static function (array $pids, array $cart, int $client, array $form, array $p) {
+    return pmNewOnlyRefusals($pids, $cart, $client, $form, $p[0], $p[1], $p[2], $p[3], $p[4]);
+};
+$guestForm = ['firstname' => 'Liisa', 'lastname' => 'Nieminen', 'email' => 'liisa+x@example.test', 'address1' => '', 'phonenumber' => ''];
+
+$r = $run([422], [354 => 1], 0, $guestForm, $mk(false, $paying, [13]));
+ok($r === [] && $calls === ['paid' => 0, 'row' => 0, 'paying' => 0, 'ip' => 0], 'a cart without a listed product is never checked');
+$r = $run([422], [422 => 1], 7, [], $mk(true, $paying, []));
+ok(count($r) === 1 && $r[0]['pid'] === 422 && strpos($r[0]['log'], 'account has paid before') !== false, 'a logged-in client who paid before is refused');
+ok(strpos($r[0]['text'], 'new customers only') !== false && strpos($r[0]['text'], 'New &lt;Year&gt; Box') === 0, 'the message names the product, HTML-escaped');
+ok(strpos($r[0]['text'], 'client') === false || strpos($r[0]['text'], 'existing customer') !== false, 'the message does not name a matching account');
+$r = $run([422], [422 => 1], 7, [], $mk(false, $paying, [13]));
+ok(count($r) === 1 && strpos($r[0]['log'], 'matches paying client 13 (ip+identity)') !== false, 'a logged-in client who never paid but matches a paying account is refused');
+$r = $run([422], [422 => 1], 7, [], $mk(false, $paying, []));
+ok($r === [], 'a logged-in client with no payment and no match is allowed');
+$r = $run([422], [422 => 1], 0, $guestForm, $mk(false, $paying, [13]));
+ok(count($r) === 1 && strpos($r[0]['log'], 'matches paying client 13') !== false, 'a guest at checkout is judged by the form fields');
+$r = $run([422], [422 => 1], 0, ['firstname' => 'Zed', 'lastname' => 'Quill', 'email' => 'zed@example.test', 'address1' => 'Somewhere Road 9', 'phonenumber' => '0412345678'], $mk(false, $paying, [13]));
+ok($r === [], 'a guest with nothing in common is allowed');
+$r = $run([422], [422 => 1], 0, $guestForm, $mk(false, $paying, [], new \RuntimeException('database gone')));
+ok(count($r) === 1 && strpos($r[0]['text'], 'try again in a few minutes') !== false && strpos($r[0]['log'], 'check failed, refused: RuntimeException') !== false, 'a failing check refuses (fail closed)');
+$r = $run([422, 423], [422 => 1, 354 => 1, 423 => 1], 0, ['firstname' => 'Zed', 'lastname' => 'Quill', 'email' => 'zed@example.test'], $mk(false, [], []));
+ok($r === [], 'two listed products, nothing wrong: both pass');
+$r = $run([422, 423], [422 => 1, 354 => 1, 423 => 1], 7, [], $mk(true, [], []));
+ok(count($r) === 2 && $r[0]['pid'] === 422 && $r[1]['pid'] === 423, 'two listed products in one cart get one refusal each');
+
+// Loading the hook outside WHMCS registers nothing and defines no hook function.
+ok(!function_exists('add_hook'), 'no add_hook in this process: the file only defines functions');
+
+echo "newCustomersOnlyTest: $pass passed, $fail failed\n";
+exit($fail === 0 ? 0 : 1);
