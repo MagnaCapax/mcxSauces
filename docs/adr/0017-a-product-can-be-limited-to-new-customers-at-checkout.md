@@ -30,9 +30,10 @@ the offer is for (ADR-0011 records how WHMCS 9.0.x treats the sibling `oncepercl
 - **A new hook file that refuses on the person's details, and fails closed for listed products only** (chosen).
 
 ## Decision
-- A new hook `whmcs/hooks/newCustomersOnly.php` on `ShoppingCartValidateCheckout` (priority 1), configured by
-  `pm-private/new-customers-only.json`: `{"v":1,"pids":[...]}`. A missing file or an empty list is a no-op; a cart without a
-  listed product is never touched.
+- A new hook `whmcs/hooks/newCustomersOnly.php` on `ShoppingCartValidateCheckout` (priority 1), configured by the `new_only`
+  member of the per-product limits file the cap hook already reads, `pm-private/product-per-client-cap.json`:
+  `{"v":1,"caps":{...},"new_only":{"<product id>":1}}`. The cap hook ignores the member, so no second file and no second
+  write path exist. A missing file or no `new_only` member is a no-op; a cart without a listed product is never touched.
 - For a cart with a listed product the buyer is refused when the account has paid before (a gateway payment row, the
   rule of the sales report's "new customers" figure, or an Active or Suspended service that costs money), or when ANOTHER
   paying account matches: the same mailbox (case, "+tag" and Gmail dots ignored), or the same name and the same street
@@ -55,7 +56,7 @@ the offer is for (ADR-0011 records how WHMCS 9.0.x treats the sibling `oncepercl
 - The check reads the paying accounts of the whole customer base on each checkout of a listed product (a few thousand
   rows). It runs only for carts with a listed product.
 - A config file that exists but is unreadable lists nothing, so the rule is off until it is fixed. The file is changed only
-  by a checksummed patch that reads it back.
+  by the checksummed config tool that reads it back, and a product leaves the list the same way when its sale ends.
 - Tests: `php whmcs/hooks/tests/newCustomersOnlyTest.php` (no database): the config shapes, each key, every rule alone, each
   lone detail that must not refuse, the shared-exit edge at 10 and 11 accounts, and the whole-cart decision including the
   failing check.

@@ -35,8 +35,10 @@
  *
  * THE CONFIG FILE
  * ---------------
- * JSON, readable by the web user, kept OUTSIDE the web root: {"v":1,"pids":[<product id>, ...]}.
- * A missing file or an empty list makes the hook a no-op (nothing is listed, nothing to protect).
+ * The per-product limits file of product_per_client_cap.php, JSON, readable by the web user, kept OUTSIDE the web root:
+ *   {"v":1,"caps":{...},"new_only":{"<product id>":1, ...}}
+ * Only the "new_only" member is read here; the sibling hook ignores it. A missing file or no "new_only" member makes the hook a
+ * no-op (nothing is listed, nothing to protect).
  *
  * FAILURE MODE (the opposite of its siblings, on purpose)
  * ----------------------------------------------------
@@ -58,7 +60,7 @@
  * - A refusal tells a guest that something matches a paying account, the same fact WHMCS shows with "email already registered".
  *
  * Deploy to: <whmcs_root>/includes/hooks/newCustomersOnly.php
- * Configure: define PM_NEW_ONLY_FILE before load, or use the default below.
+ * Configure: define PM_NEW_ONLY_FILE before load, or use the default below (the same file as product_per_client_cap.php).
  * Test:      php whmcs/hooks/tests/newCustomersOnlyTest.php
  *
  * Made for pulsedmedia.com
@@ -72,8 +74,9 @@
 declare(strict_types=1);
 
 if (!defined('PM_NEW_ONLY_FILE')) {
-    // A "pm-private" directory two levels above the WHMCS root, i.e. outside a typical web root.
-    define('PM_NEW_ONLY_FILE', (defined('ROOTDIR') ? dirname(ROOTDIR, 2) : sys_get_temp_dir()) . '/pm-private/new-customers-only.json');
+    // The per-product limits file of product_per_client_cap.php, in a "pm-private" directory two levels above the WHMCS root,
+    // i.e. outside a typical web root. This hook reads its "new_only" member and nothing else.
+    define('PM_NEW_ONLY_FILE', (defined('ROOTDIR') ? dirname(ROOTDIR, 2) : sys_get_temp_dir()) . '/pm-private/product-per-client-cap.json');
 }
 if (!defined('PM_NEW_ONLY_HUB_MAX')) {
     // More accounts than this that ordered from one IP address make it a shared exit, not a person.
@@ -82,20 +85,20 @@ if (!defined('PM_NEW_ONLY_HUB_MAX')) {
 
 if (!function_exists('pmNewOnlyPids')) {
 
-    /** Listed product ids from the config file; [] when the file is missing, unreadable or not {"v":1,"pids":[...]}. */
+    /** Listed product ids: the keys of the "new_only" map of the config file; [] when the file is missing, unreadable, not "v":1 or has no such map. */
     function pmNewOnlyPids(string $file = PM_NEW_ONLY_FILE): array
     {
         if (!is_file($file)) {
             return [];
         }
         $data = json_decode((string) @file_get_contents($file), true);
-        if (!is_array($data) || ($data['v'] ?? null) !== 1 || !is_array($data['pids'] ?? null)) {
+        if (!is_array($data) || ($data['v'] ?? null) !== 1 || !is_array($data['new_only'] ?? null)) {
             return [];
         }
         $out = [];
-        foreach ($data['pids'] as $pid) {
-            if (is_int($pid) && $pid > 0) {
-                $out[$pid] = $pid;
+        foreach ($data['new_only'] as $pid => $on) {
+            if (ctype_digit((string) $pid) && (int) $pid > 0 && $on === 1) {
+                $out[(int) $pid] = (int) $pid;
             }
         }
         return array_values($out);

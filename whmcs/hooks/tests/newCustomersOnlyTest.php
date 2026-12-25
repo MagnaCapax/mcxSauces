@@ -28,21 +28,23 @@ function ok(bool $cond, string $name): void
     }
 }
 
-// Config file: missing, unreadable JSON, wrong version, wrong shape, mixed values.
+// Config file (the per-product limits file): missing, unreadable JSON, wrong version, no new_only member, wrong shapes.
 $dir = sys_get_temp_dir() . '/nco-test-' . bin2hex(random_bytes(4));
 mkdir($dir, 0700);
-$cfg = $dir . '/new-customers-only.json';
+$cfg = $dir . '/product-per-client-cap.json';
 ok(pmNewOnlyPids($cfg) === [], 'missing config lists nothing');
 file_put_contents($cfg, '{not json');
 ok(pmNewOnlyPids($cfg) === [], 'bad JSON lists nothing');
-file_put_contents($cfg, '{"v":2,"pids":[422]}');
+file_put_contents($cfg, '{"v":2,"new_only":{"422":1}}');
 ok(pmNewOnlyPids($cfg) === [], 'wrong version lists nothing');
-file_put_contents($cfg, '{"v":1,"pids":"422"}');
-ok(pmNewOnlyPids($cfg) === [], 'pids that is not a list lists nothing');
-file_put_contents($cfg, '{"v":1,"pids":[422,"423",0,-5,422,1.5,500]}');
-ok(pmNewOnlyPids($cfg) === [422, 500], 'only positive whole product ids, once each');
-file_put_contents($cfg, '{"v":1,"pids":[]}');
-ok(pmNewOnlyPids($cfg) === [], 'empty list lists nothing');
+file_put_contents($cfg, '{"v":1,"caps":{"354":1},"cooldown_days":{"297":90}}');
+ok(pmNewOnlyPids($cfg) === [], 'a file with caps and no new_only member lists nothing');
+file_put_contents($cfg, '{"v":1,"new_only":[422]}');
+ok(pmNewOnlyPids($cfg) === [], 'a list where the map belongs does not list pid 422 (a list is read as keys 0, which are not product ids)');
+file_put_contents($cfg, '{"v":1,"caps":{"354":1},"new_only":{"422":1,"423":0,"x":1,"0":1,"-5":1,"500":1,"501":"1"}}');
+ok(pmNewOnlyPids($cfg) === [422, 500], 'only positive whole product ids switched on with 1, once each');
+file_put_contents($cfg, '{"v":1,"caps":{"354":1},"new_only":{}}');
+ok(pmNewOnlyPids($cfg) === [], 'an empty new_only map lists nothing');
 unlink($cfg);
 rmdir($dir);
 
