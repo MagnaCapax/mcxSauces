@@ -15,7 +15,9 @@
  * -------------------
  *   ShoppingCartValidateCheckout (before the order exists), for a cart that holds a listed product:
  *     the buyer is refused when
- *       - the account has paid before (a gateway payment, or an Active or Suspended service that costs money), or
+ *       - the account was registered more than PM_NEW_ONLY_DAYS (30) days ago: a new customer is an account registered
+ *         within the last 30 days (ADR-0018), however much it has paid since, so one new customer can order several
+ *         different listed products (the per-customer cap keeps it to one of each), or
  *       - ANOTHER paying account matches the buyer's details: the same mailbox (case, "+tag" and Gmail dots
  *         ignored), or the same name AND the same street address, or the same name AND the same phone number,
  *         or the same order IP address AND one of name, street address or phone number.
@@ -29,9 +31,16 @@
  *
  * WHO COUNTS AS "PAYING"
  * ----------------------
- * A client with a gateway payment row (tblaccounts: gateway set, billingnoteid 0, amountin above 0: the rule
+ * Only the same-person match below uses it: an account that is the buyer's own person and paid is a reason to refuse a
+ * second account. A client with a gateway payment row (tblaccounts: gateway set, billingnoteid 0, amountin above 0: the rule
  * of the sales report's "new customers" figure) or with an Active or Suspended service that costs money.
  * A free trial, an unpaid order and a cancelled unpaid order do not make anyone a customer.
+ *
+ * TRANSFERS
+ * ---------
+ * A listed product is not moved to an account that is not new either: pmNewOnlyTransferRefusal() is the one rule, asked by
+ * the service-transfer worker (move-product.php, which both transfer doors run) and by the transfer-key claim before it
+ * stops anyone's automatic payment. The giver is not checked: a new customer may pass a box to another new customer.
  *
  * THE CONFIG FILE
  * ---------------
@@ -55,8 +64,10 @@
  * - A person with no earlier payment, no shared mailbox and no shared detail cannot be told from a new customer.
  * - Two checkouts by one account in the same second can both pass; the per-customer cap has the same limit.
  * - A client whose only payments were later refunded still counts as a former customer (the payment row stays).
- * - Not matched: a catch-all domain where only the local part changes, an IPv6 address that rotates, a name written in
- *   one-letter Han or Hangul tokens, and a service transferred to another account after the order.
+ * - Not matched: a catch-all domain where only the local part changes, an IPv6 address that rotates, and a name written in
+ *   one-letter Han or Hangul tokens.
+ * - An account registered within 30 days that was made only to receive a box is a new customer by this rule; the same-person
+ *   match and the per-customer cap are what catch a second account of a paying person.
  * - A refusal tells a guest that something matches a paying account, the same fact WHMCS shows with "email already registered".
  *
  * Deploy to: <whmcs_root>/includes/hooks/newCustomersOnly.php
@@ -77,6 +88,10 @@ if (!defined('PM_NEW_ONLY_FILE')) {
     // The per-product limits file of product_per_client_cap.php, in a "pm-private" directory two levels above the WHMCS root,
     // i.e. outside a typical web root. This hook reads its "new_only" member and nothing else.
     define('PM_NEW_ONLY_FILE', (defined('ROOTDIR') ? dirname(ROOTDIR, 2) : sys_get_temp_dir()) . '/pm-private/product-per-client-cap.json');
+}
+if (!defined('PM_NEW_ONLY_DAYS')) {
+    // A new customer is an account registered within this many days (ADR-0018).
+    define('PM_NEW_ONLY_DAYS', 30);
 }
 if (!defined('PM_NEW_ONLY_HUB_MAX')) {
     // More accounts than this that ordered from one IP address make it a shared exit, not a person.
@@ -102,6 +117,42 @@ if (!function_exists('pmNewOnlyPids')) {
             }
         }
         return array_values($out);
+    }
+
+    /**
+     * True when a client's registration date (tblclients.datecreated, 'Y-m-d' with or without a time) lies within the last
+     * PM_NEW_ONLY_DAYS days of $now, today and the day PM_NEW_ONLY_DAYS days back included. A missing, zero, unreadable or
+     * future date (more than one day ahead) is not new: an account that cannot be dated gets no new-customer offer.
+     */
+    function pmNewOnlyRegisteredRecently(string $dateCreated, ?int $now = null): bool
+    {
+        $day = substr(trim($dateCreated), 0, 10);
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/D', $day) !== 1) {
+            return false;
+        }
+        $now = $now ?? time();
+        return $day >= gmdate('Y-m-d', $now - PM_NEW_ONLY_DAYS * 86400) && $day <= gmdate('Y-m-d', $now + 86400);
+    }
+
+    /**
+     * The transfer door of the rule: '' when a service of product $pid may move to a client registered on $targetDateCreated,
+     * 'target_not_new' when $pid is a listed product and the client is not a new customer. $pids defaults to the config file's list,
+     * so an unlisted product, a missing file and an unreadable file all answer ''.
+     */
+    function pmNewOnlyTransferRefusal(int $pid, string $targetDateCreated, ?array $pids = null, ?int $now = null): string
+    {
+        $pids = $pids ?? pmNewOnlyPids();
+        if (!in_array($pid, $pids, true)) {
+            return '';
+        }
+        return pmNewOnlyRegisteredRecently($targetDateCreated, $now) ? '' : 'target_not_new';
+    }
+
+    /** What a person who tried to receive a listed service reads (the transfer-key claim page); no product name, no other account. */
+    function pmNewOnlyTransferMessage(): string
+    {
+        return 'This service is from an offer for new customers only: accounts registered within the last ' . PM_NEW_ONLY_DAYS
+            . ' days. Your account is older, so it cannot receive it.';
     }
 
     /** Lowercase letters only, accents stripped, tokens of 2+ letters, at most 8 (names come from a form). */
@@ -229,12 +280,16 @@ if (!function_exists('pmNewOnlyPids')) {
         return $hits;
     }
 
-    /** Customer message for one product; the name is HTML-escaped. $failed = the check itself broke. */
-    function pmNewOnlyMessage(string $productName, bool $failed): string
+    /** Customer message for one product; the name is HTML-escaped. $failed = the check itself broke; $tooOld = the buyer's own account is older than PM_NEW_ONLY_DAYS days. */
+    function pmNewOnlyMessage(string $productName, bool $failed, bool $tooOld = false): string
     {
         $name = htmlspecialchars($productName !== '' ? $productName : 'This product', ENT_QUOTES, 'UTF-8');
         if ($failed) {
             return sprintf('%s is an offer for new customers and we could not check just now whether you are one. Please try again in a few minutes.', $name);
+        }
+        if ($tooOld) {
+            return sprintf('%s is an offer for new customers only: accounts registered within the last %d days. Your account is older, so this offer cannot'
+                . ' be ordered with it. If you think this is a mistake, please contact support; the regular products stay available.', $name, PM_NEW_ONLY_DAYS);
         }
         return sprintf('%s is an offer for new customers only: people who have not paid Pulsed Media before. Your details match an existing customer,'
             . ' so this offer cannot be ordered with them. If you are a new customer and think this is a mistake, please contact support;'
@@ -242,12 +297,12 @@ if (!function_exists('pmNewOnlyPids')) {
     }
 
     /**
-     * Pure decision for a whole cart. $cartQty = [pid => quantity]. The providers read the world: $hasPaid(clientId): bool,
-     * $buyerRow(clientId): row of the logged-in client, $paying(clientId): rows of the other paying accounts, $ipHolders(clientId): ids,
-     * $name(pid): product name. Returns rows ['pid', 'text' => customer message, 'log' => Activity Log text], none for a cart
-     * without a listed product. An exception from a provider refuses (fail closed).
+     * Pure decision for a whole cart. $cartQty = [pid => quantity]. The providers read the world: $isNewClient(clientId): bool (registered
+     * within PM_NEW_ONLY_DAYS days), $buyerRow(clientId): row of the logged-in client, $paying(clientId): rows of the other paying
+     * accounts, $ipHolders(clientId): ids, $name(pid): product name. Returns rows ['pid', 'text' => customer message, 'log' => Activity
+     * Log text], none for a cart without a listed product. An exception from a provider refuses (fail closed).
      */
-    function pmNewOnlyRefusals(array $pids, array $cartQty, int $clientId, array $form, callable $hasPaid, callable $buyerRow,
+    function pmNewOnlyRefusals(array $pids, array $cartQty, int $clientId, array $form, callable $isNewClient, callable $buyerRow,
         callable $paying, callable $ipHolders, callable $name): array
     {
         $listed = [];
@@ -261,10 +316,12 @@ if (!function_exists('pmNewOnlyPids')) {
         }
         $text = null;
         $log = '';
+        $tooOld = false;
         try {
-            if ($clientId > 0 && $hasPaid($clientId)) {
+            if ($clientId > 0 && !$isNewClient($clientId)) {
                 $text = false;
-                $log = 'account has paid before';
+                $tooOld = true;
+                $log = 'account registered more than ' . PM_NEW_ONLY_DAYS . ' days ago';
             } else {
                 $buyer = pmNewOnlyIdentity($clientId > 0 ? (array) $buyerRow($clientId) : $form);
                 $hits = pmNewOnlyMatches($buyer, (array) $paying($clientId), (array) $ipHolders($clientId));
@@ -292,20 +349,20 @@ if (!function_exists('pmNewOnlyPids')) {
             } catch (\Throwable $e) {
                 $productName = '';   // the message still goes out, with its generic product wording
             }
-            $rows[] = ['pid' => $pid, 'text' => pmNewOnlyMessage($productName, $text === true),
+            $rows[] = ['pid' => $pid, 'text' => pmNewOnlyMessage($productName, $text === true, $tooOld),
                 'log' => sprintf('product %d %s', $pid, $log)];
         }
         return $rows;
     }
 
-    /** Needs WHMCS. True when the client has a gateway payment or an Active or Suspended service that costs money. */
-    function pmNewOnlyHasPaid(int $clientId): bool
+    /** Needs WHMCS. True when the client's registration date (tblclients.datecreated) is within PM_NEW_ONLY_DAYS days. A missing client row throws (the check then fails closed). */
+    function pmNewOnlyIsNewClient(int $clientId): bool
     {
-        $db = '\WHMCS\Database\Capsule';
-        return $db::table('tblaccounts')->where('userid', $clientId)->where('gateway', '<>', '')->where('billingnoteid', 0)
-                ->where('amountin', '>', 0)->exists()
-            || $db::table('tblhosting')->where('userid', $clientId)->whereIn('domainstatus', ['Active', 'Suspended'])
-                ->where('amount', '>', 0)->exists();
+        $date = \WHMCS\Database\Capsule::table('tblclients')->where('id', $clientId)->value('datecreated');
+        if ($date === null) {
+            throw new \RuntimeException('client row missing');
+        }
+        return pmNewOnlyRegisteredRecently((string) $date);
     }
 
     /** Needs WHMCS. The paying accounts other than $exceptId, with the columns pmNewOnlyIdentity reads. */
@@ -385,7 +442,7 @@ if (!function_exists('pmNewOnlyPids')) {
             }
             $rows = pmNewOnlyRefusals($pids, $cartQty, $clientId, is_array($vars) ? $vars : [],
                 function (int $id): bool {
-                    return pmNewOnlyHasPaid($id);
+                    return pmNewOnlyIsNewClient($id);
                 },
                 function (int $id): array {
                     return pmNewOnlyClientRow($id);
