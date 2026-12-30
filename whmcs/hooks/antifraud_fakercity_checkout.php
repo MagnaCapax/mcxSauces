@@ -202,9 +202,13 @@ if (!defined('PM_ANTIFRAUD_COMPOUND_PREFIXES')) {
  *
  * Logs are date-partitioned: <dir>/YYYYMMDD.jsonl
  * Set to empty string to disable logging.
+ *
+ * The log must live outside the directories the web server serves. The default is a "pm-private" directory two levels above
+ * the WHMCS root (the same default as payer_blocklist.php). The hook refuses to write when the directory resolves inside the
+ * WHMCS root or the web server's document root, and says so in the PHP error log.
  */
 if (!defined('PM_ANTIFRAUD_LOG_DIR')) {
-    define('PM_ANTIFRAUD_LOG_DIR', __DIR__ . '/../../log/antifraud-checkout');
+    define('PM_ANTIFRAUD_LOG_DIR', (defined('ROOTDIR') ? dirname(ROOTDIR, 2) : sys_get_temp_dir()) . '/pm-private/antifraud-checkout');
 }
 
 /**
@@ -592,6 +596,40 @@ function pm_antifraud_score(array $fields, string $productName): array
 }
 
 // ---------------------------------------------------------------------------
+// Log location guard
+// ---------------------------------------------------------------------------
+
+/**
+ * True when $dir is, or would be once created, inside the WHMCS root or the web server's document root, i.e. a place where
+ * the web server hands out the files in it. The nearest existing parent is resolved with realpath (symlinks, "..") and the
+ * missing remainder is appended; a remainder that still holds ".." counts as inside (fail closed).
+ */
+function pmAntifraudLogDirIsWebServed(string $dir): bool
+{
+    $rest = '';
+    $existing = $dir;
+    while ($existing !== '' && ($real = realpath($existing)) === false) {
+        $rest = '/' . basename($existing) . $rest;
+        $parent = dirname($existing);
+        if ($parent === $existing) {
+            break;
+        }
+        $existing = $parent;
+    }
+    if (!isset($real) || $real === false || strpos($rest, '/..') !== false) {
+        return true;
+    }
+    $resolved = rtrim($real, '/') . $rest;
+    foreach ([defined('ROOTDIR') ? ROOTDIR : '', $_SERVER['DOCUMENT_ROOT'] ?? ''] as $root) {
+        $rootReal = $root !== '' ? realpath($root) : false;
+        if ($rootReal !== false && ($resolved === $rootReal || strpos($resolved, rtrim($rootReal, '/') . '/') === 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Hook registration
 // ---------------------------------------------------------------------------
 
@@ -639,6 +677,10 @@ add_hook('ShoppingCartValidateCheckout', 1, function ($vars) use ($PM_ANTIFRAUD_
 
         // Audit log — hash email for correlation without PII exposure
         $logDir = PM_ANTIFRAUD_LOG_DIR;
+        if ($logDir !== '' && pmAntifraudLogDirIsWebServed($logDir)) {
+            error_log('antifraud checkout hook: PM_ANTIFRAUD_LOG_DIR is inside the web root, nothing is logged; set it to a directory outside it');
+            $logDir = '';
+        }
         if ($logDir !== '') {
             $emailHash = $email !== ''
                 ? substr(hash('sha256', strtolower(trim($email))), 0, 8)

@@ -1,3 +1,3 @@
-# Runtime logs written by the WHMCS hooks (e.g. whmcs/hooks/antifraud_fakercity_checkout.php
-# writes log/antifraud-checkout/YYYYMMDD.jsonl). Machine data about checkouts: never commit.
+# Runtime logs from running the scripts in this tree (hooks keep theirs outside the web root,
+# see ADR-0019). Machine data about checkouts: never commit.
 /log/
