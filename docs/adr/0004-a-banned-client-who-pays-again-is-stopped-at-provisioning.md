@@ -3,7 +3,7 @@
 ## Metadata
 - Author: Väinämöinen
 - Date: 2026-10-23
-- Status: Accepted. Supersedes the provisioning part of ADR-0003.
+- Status: Accepted. Supersedes the provisioning part of ADR-0003. Failure mode narrowed by ADR-0020 (2027-01-01).
 
 ## Context
 ADR-0003 made the blacklist group refuse new orders at checkout and left provisioning alone, because a scheduled
@@ -37,6 +37,8 @@ No WHMCS hook can refuse a payment: the invoice is marked paid before any hook r
   the ruling and names the way to lift it: move the client out of the group first.
 - Addon creates are not checked: they hang off a parent service, and the parent was already refused.
 - Failure mode is unchanged: an exception allows provisioning.
+- Update 2027-01-01 (ADR-0020): that holds for an exception before the decision. Once the decision is to block, a failure
+  to record it (Activity Log line, client note) goes to the PHP error log and provisioning stays aborted.
 - The re-provisioning job skips clients in the blacklist group, so it does not try a create the hook will refuse.
 
 ## Consequences

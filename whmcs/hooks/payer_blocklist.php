@@ -56,8 +56,9 @@
  *
  * FAILURE MODE
  * ------------
- * Missing file, bad JSON, any exception: ALLOW. A bug in fraud detection must never
- * block a legitimate paying customer.
+ * Missing file, bad JSON, any exception before a decision: ALLOW. A bug in fraud detection
+ * must never block a legitimate paying customer. Once the decision is "block", a failure to
+ * record it (Activity Log line, client note) goes to the PHP error log and the block stands.
  *
  * Deploy to: <whmcs_root>/includes/hooks/payer_blocklist.php
  * Configure: define PM_PAYER_BLOCKLIST_FILE / PM_PAYER_BLOCKLIST_LOG_DIR before load,
@@ -244,6 +245,19 @@ function pm_pbl_log(string $event, array $row): void
     $line = json_encode(['ts' => gmdate('c'), 'event' => $event] + $row, JSON_UNESCAPED_SLASHES);
     if ($line !== false) {
         @file_put_contents($file, $line . "\n", FILE_APPEND | LOCK_EX);
+    }
+}
+
+/**
+ * Run one recording step of a match (Activity Log line, client note). A failure goes to the PHP error log and never
+ * changes the decision: a block that could not be recorded is still a block.
+ */
+function pmPblRecord(callable $step): void
+{
+    try {
+        $step();
+    } catch (\Throwable $e) {
+        error_log('payer_blocklist: recording failed, decision unchanged: ' . $e->getMessage());
     }
 }
 
@@ -448,7 +462,7 @@ if (function_exists('add_hook') && defined('ROOTDIR')) {
                     }
                     if (pm_pbl_group_blocks((int) $c->groupid, is_array($cart) ? $cart : [])) {
                         pm_pbl_log('match', ['stage' => 'checkout', 'decision' => 'block', 'entry' => 'group', 'client_id' => $clientId]);
-                        logActivity(sprintf('PAYER-BLOCKLIST BLOCK at checkout: blacklist group %d, client_id=%d', PM_BLACKLIST_GROUP_ID, $clientId));
+                        pmPblRecord(fn () => logActivity(sprintf('PAYER-BLOCKLIST BLOCK at checkout: blacklist group %d, client_id=%d', PM_BLACKLIST_GROUP_ID, $clientId)));
                         return PM_PAYER_BLOCKLIST_BLOCK_MESSAGE;
                     }
                 }
@@ -463,9 +477,9 @@ if (function_exists('add_hook') && defined('ROOTDIR')) {
             }
             pm_pbl_log('match', ['stage' => 'checkout', 'decision' => $r['decision'], 'entry' => $r['entry'],
                 'client_id' => $clientId, 'name' => $r['name'], 'email' => $r['email'], 'address' => $r['address'], 'phone' => $r['phone']]);
-            logActivity(sprintf('PAYER-BLOCKLIST %s at checkout: entry %s, client_id=%d, matched name=%s email=%s address=%s phone=%s',
+            pmPblRecord(fn () => logActivity(sprintf('PAYER-BLOCKLIST %s at checkout: entry %s, client_id=%d, matched name=%s email=%s address=%s phone=%s',
                 strtoupper($r['decision']), $r['entry'], $clientId, $r['name'] ? 'yes' : 'no', $r['email'] ? 'yes' : 'no',
-                $r['address'] ? 'yes' : 'no', $r['phone'] ? 'yes' : 'no'));
+                $r['address'] ? 'yes' : 'no', $r['phone'] ? 'yes' : 'no')));
             return $r['decision'] === 'block' ? PM_PAYER_BLOCKLIST_BLOCK_MESSAGE : '';
         } catch (\Throwable $e) {
             error_log('payer_blocklist: checkout check failed, order allowed: ' . $e->getMessage());
@@ -486,9 +500,9 @@ if (function_exists('add_hook') && defined('ROOTDIR')) {
                 if ($c && pm_pbl_provision_group_blocks((int) $c->groupid)) {
                     pm_pbl_log('match', ['stage' => 'provision', 'decision' => 'block', 'entry' => 'group',
                         'client_id' => $clientId, 'service_id' => $serviceId]);
-                    logActivity(sprintf('PAYER-BLOCKLIST BLOCK at provisioning: service %d, blacklist group %d',
-                        $serviceId, PM_BLACKLIST_GROUP_ID), $clientId);
-                    pm_pbl_note_once($clientId, $serviceId, pm_pbl_group_provision_note($serviceId, gmdate('d/m/Y')));
+                    pmPblRecord(fn () => logActivity(sprintf('PAYER-BLOCKLIST BLOCK at provisioning: service %d, blacklist group %d',
+                        $serviceId, PM_BLACKLIST_GROUP_ID), $clientId));
+                    pmPblRecord(fn () => pm_pbl_note_once($clientId, $serviceId, pm_pbl_group_provision_note($serviceId, gmdate('d/m/Y'))));
                     return ['abortcmd' => true];
                 }
             }
@@ -512,12 +526,12 @@ if (function_exists('add_hook') && defined('ROOTDIR')) {
             $line = sprintf('PAYER-BLOCKLIST %s at provisioning: service %d, entry %s, matched name=%s email=%s payer_id=%s address=%s phone=%s',
                 strtoupper($r['decision']), $serviceId, $r['entry'], $r['name'] ? 'yes' : 'no', $r['email'] ? 'yes' : 'no',
                 $r['payer'] ? 'yes' : 'no', $r['address'] ? 'yes' : 'no', $r['phone'] ? 'yes' : 'no');
-            logActivity($line, $clientId);
+            pmPblRecord(fn () => logActivity($line, $clientId));
             if ($r['decision'] !== 'block') {
                 return [];
             }
-            pm_pbl_note_once($clientId, $serviceId, $line . '. Provisioning aborted; return the payment and close the account.'
-                . '  -payer_blocklist ' . gmdate('d/m/Y'));
+            pmPblRecord(fn () => pm_pbl_note_once($clientId, $serviceId, $line . '. Provisioning aborted; return the payment and close the account.'
+                . '  -payer_blocklist ' . gmdate('d/m/Y')));
             return ['abortcmd' => true];
         } catch (\Throwable $e) {
             error_log('payer_blocklist: provisioning check failed, service allowed: ' . $e->getMessage());
