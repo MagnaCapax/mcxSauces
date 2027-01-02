@@ -2,7 +2,7 @@
 
 ## What this is
 
-Scripts and configuration Magna Capax uses to run its systems, published as-is for others to read and reuse. Files are grouped by the system they run on: `baremetal/`, `proxmox/`, `whmcs/` (WHMCS hooks and a slot-release engine), `assets/` for shared data. There is no build and no shared runtime; each file is used on its own. [ADR-0001](docs/adr/0001-architecture-layout-and-languages.md) describes the layout and the languages.
+Scripts and configuration Magna Capax uses to run its systems, published as-is for others to read and reuse. Files are grouped by the system they run on: `baremetal/`, `proxmox/`, `whmcs/` (WHMCS hooks and a slot-release engine), `linux/` (small tools for any Linux machine, one per article that prints them: ADR-0021), `assets/` for shared data. There is no build and no shared runtime; each file is used on its own. [ADR-0001](docs/adr/0001-architecture-layout-and-languages.md) describes the layout and the languages.
 
 Start with [`development/`](development/README.md): the [engineering principles](development/engineering-principles.md) explain every rule below with its reason and the mistake that taught it, and list the sibling repositories' docs and decisions.
 

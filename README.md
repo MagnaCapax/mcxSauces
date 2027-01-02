@@ -5,6 +5,10 @@ This repository hosts all of the scripts and configuration files for Magna Capax
 
 The goal of our hierarchy philosophy is to organize resources in a way that reflects their use cases and their associated systems. We've structured the repository into categories that make sense for our specific systems and scripts, making it intuitive for users to navigate.
 
+## Small tools for any Linux machine
+
+The scripts from our articles are in [`linux/`](linux/README.md), one file each, with a link to the article that explains it.
+
 ## Repository Structure
 
 Here's an overview of our repository structure:
