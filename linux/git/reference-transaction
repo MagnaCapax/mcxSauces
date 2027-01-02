@@ -7,7 +7,7 @@
 # lose track of. The hook makes git itself refuse it, whichever tool is driving git.
 #
 # Install: copy to .git/hooks/reference-transaction and make it executable (git 2.28 or
-# newer). It changes nothing itself. A branch rename (git branch -m) does not pass this hook.
+# newer). It changes nothing itself. Git does not call it for a branch rename (git branch -m).
 # Shell, because git hooks run where PHP may be absent.
 #
 # The article that explains it:
