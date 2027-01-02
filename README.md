@@ -8,6 +8,8 @@ The goal of our hierarchy philosophy is to organize resources in a way that refl
 ## Small tools for any Linux machine
 
 The scripts from our articles are in [`linux/`](linux/README.md), one file each, with a link to the article that explains it.
+Two that belong to one product are with it: [`proxmox/proxmox-pve1-check.sh`](proxmox/proxmox-pve1-check.sh) and
+[`whmcs/hooks/account_level_once.php`](whmcs/hooks/account_level_once.php).
 
 ## Repository Structure
 

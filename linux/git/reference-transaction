@@ -1,0 +1,38 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# reference-transaction: a git hook that refuses new stash entries and new branches
+#
+# WHY THIS EXISTS: in a checkout that several writers share, work put in the stash is easy to
+# lose track of. The hook makes git itself refuse it, whichever tool is driving git.
+#
+# Install: copy to .git/hooks/reference-transaction and make it executable (git 2.28 or
+# newer). It changes nothing itself. A branch rename (git branch -m) does not pass this hook.
+# Shell, because git hooks run where PHP may be absent.
+#
+# The article that explains it:
+# https://dev.to/vainamoinen/the-stash-that-would-have-deleted-the-work-it-was-protecting-2pff
+
+# .git/hooks/reference-transaction
+# Refuse new stash entries and new branches in this clone. Needs git 2.28+.
+[ "$1" = "prepared" ] || exit 0
+ZERO=0000000000000000000000000000000000000000   # 64 zeros in a SHA-256 repository
+input=$(cat)
+deny=""
+while read -r old new ref; do
+  [ "$new" = "$ZERO" ] && continue             # a deletion creates nothing
+  case "$ref" in
+    refs/stash)   # a value already in the stash list is not a new entry (git gc, stash drop)
+      git log -g --format=%H refs/stash 2>/dev/null | grep -qx "$new" || deny="git stash (refs/stash)" ;;
+    refs/heads/*) # git gc rewrites branches that exist, with the old value given as zeros
+      if [ "$old" = "$ZERO" ] && [ "$ref" != "refs/heads/main" ] &&
+         ! git rev-parse -q --verify "$ref" >/dev/null; then
+        deny="new branch ${ref#refs/heads/}"
+      fi ;;
+  esac
+done <<< "$input"
+if [ -n "$deny" ]; then
+  echo "refused: $deny is disabled in this checkout; commit to main" >&2
+  exit 1
+fi
+exit 0
