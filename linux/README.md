@@ -16,5 +16,7 @@ curl -fLO https://raw.githubusercontent.com/MagnaCapax/mcxSauces/main/linux/netw
 ## Adding a script
 
 1. Folder by what it looks at (`network/`, `disk/`, `web/` and so on), file name as the article prints it.
-2. The header says why it exists, how to run it, whether it needs root, what it changes, and links the article.
-3. One new row in the table above. The code in the article and the file here stay the same.
+2. The header says why it exists, how to run it, whether it needs root and what it changes.
+3. One new row in the table above; it gets the article link once the article is published. The code in the article and the
+   file here stay the same.
+4. Run it on a testing machine first, once for real and once with a wrong argument: `tests/try.sh sh linux/<folder>/<file> <argument>`.

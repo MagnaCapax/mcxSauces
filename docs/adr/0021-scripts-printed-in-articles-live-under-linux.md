@@ -19,7 +19,7 @@ existing directory covers that.
 ## Decision
 - `linux/` holds scripts that run on any Linux machine, in folders by what they look at (`network/`, `disk/`, `web/`).
 - A script that an article tells the reader to save is added here before the article is published. The article links the
-  file, and the file's header links the article.
+  file, and the table in `linux/README.md` links the article once it is published.
 - `linux/README.md` is the index: one row per script.
 - A script here may be shell when it must run where PHP is not installed (the exception in ADR-0001), and its header says so.
 - One-line commands and short snippets stay in the article only.
