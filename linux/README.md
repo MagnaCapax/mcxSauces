@@ -6,6 +6,7 @@ Read a script before you run it. Each header says whether it needs root and what
 | File | What it tells you | Root | Changes anything | Article |
 |---|---|---|---|---|
 | [`network/nicdelta.sh`](network/nicdelta.sh) | Speed in and out, and packets the network card dropped, over the last few seconds | no | no | [Server stuck at 1 Gbit on a 2.5GbE switch](https://vainamoinenpulsedmedia.substack.com/p/server-stuck-at-1-gbit-on-a-25gbe) |
+| [`apps/immich/backup.sh`](apps/immich/backup.sh) | Backs up Immich (database dump and photo folder) to an encrypted Borg repository on a storage box | no | writes an archive, **prunes old ones** | [Immich on PMSS](https://wiki.pulsedmedia.com/wiki/Immich_on_PMSS) |
 | [`apps/jackett/set-password.sh`](apps/jackett/set-password.sh) | Sets the Jackett admin password, from inside its container | no | yes, Jackett | [Jackett on PMSS](https://wiki.pulsedmedia.com/wiki/Jackett_on_PMSS) |
 | [`apps/sportarr/set-login.sh`](apps/sportarr/set-login.sh) | Sets the URL base and login of a new Sportarr | no | yes, Sportarr | [Sportarr on PMSS](https://wiki.pulsedmedia.com/wiki/Sportarr_on_PMSS) |
 | [`apps/sportarr/check.sh`](apps/sportarr/check.sh) | Whether Sportarr answers and asks for a login | no | no | [Sportarr on PMSS](https://wiki.pulsedmedia.com/wiki/Sportarr_on_PMSS) |
